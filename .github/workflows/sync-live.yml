@@ -1,0 +1,74 @@
+name: Sync signed game file list
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '4,14,24,34,44,54 * * * *'
+permissions:
+  contents: write
+concurrency: sync-live-manifest
+jobs:
+  refresh:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate and mirror public release metadata
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node --input-type=module <<'NODE'
+          import {verify,createPublicKey} from 'node:crypto'
+          import {readFileSync,writeFileSync} from 'node:fs'
+          const requireValid=ok=>{if(!ok)throw Error('Invalid public release')}
+          function clean(input){
+           const {payload,signature,certificate,delegated,legacy}=input
+           const key=createPublicKey({format:'jwk',key:{kty:'OKP',crv:'Ed25519',x:'QGxv97bJxcGJHS5Rnb4BR8SCkEA7J403rrhiyE8kOWE'}})
+           const msg='PAAGRIO-PATCH-V1\n'+payload
+           requireValid(verify(null,Buffer.from(certificate??msg),key,Buffer.from(signature,'base64url')))
+           const m=JSON.parse(payload)
+           requireValid(m.schema===1&&Number.isSafeInteger(m.sequence)&&m.sequence>0&&m.files.length>0&&!m.sources?.length&&!/https?:|\/p\//i.test(payload.replaceAll('\\/','/'))&&!/https?:/i.test(JSON.stringify(m)))
+           requireValid(typeof legacy==='string' && /^[a-zA-Z0-9_+\/=-]+$/.test(legacy))
+           if(certificate){
+            const a=certificate.split('\n')
+            requireValid(a.length===6&&a[0]==='PAAGRIO-PATCH-DELEGATE-V1'&&m.kind==='patch'&&m.sequence>=Number(a[4])&&m.sequence<=Number(a[5]))
+            const sub=createPublicKey({format:'jwk',key:{kty:'RSA',e:'AQAB',n:Buffer.from(a[1],'base64').toString('base64url')}})
+            requireValid(verify('sha256',Buffer.from(msg),sub,Buffer.from(delegated,'base64')))
+           }
+           const available=new Set(input.sources.filter(x=>x.name==='Cloudflare R2').flatMap(x=>x.objects||[]))
+           const sources=available.size && m.files.every(f=>available.has(f.sha256))?[{name:'Cloudflare R2',url:'https://paagrio-patch-mirror.antinav-prosto-dev.workers.dev/',weight:100}]:[]
+           return {payload,signature,legacy,...(certificate?{certificate,delegated}:{}),sources}
+          }
+          if(process.argv[2]){
+           const x=JSON.parse(readFileSync(process.argv[2]))
+           clean(x)
+           let fail=false
+           try{clean({...x,payload:x.payload+' '})}catch{fail=true}
+           requireValid(fail)
+           console.log('PASS signature and tampering')
+          }else{
+           const res=await fetch('https://paagrio.com/updater/signed.json',{headers:{'User-Agent':'PAAGRIO-Updater/0.2.15'},redirect:'error',signal:AbortSignal.timeout(30000)})
+           requireValid(res.ok)
+           const result=clean(await res.json())
+           const root='https://api.github.com/repos/prosto-dev/paagrio-launcher-releases/contents/signed.json'
+           const headers={Authorization:'Bearer '+process.env.GITHUB_TOKEN,'Content-Type':'application/json'}
+           async function sync(){
+            const old=await fetch(root+'?ref=live-manifest',{headers,redirect:'error'})
+            requireValid(old.ok||old.status===404)
+            const now=Math.floor(Date.now()/1000)
+            let sha
+            if(old.ok){
+             const file=await old.json()
+             sha=file.sha
+             const prev=JSON.parse(Buffer.from(file.content,'base64'))
+             const before=JSON.parse(prev.payload).sequence,current=JSON.parse(result.payload).sequence
+             requireValid(current>before||current===before&&prev.payload===result.payload)
+             if(prev.payload===result.payload&&JSON.stringify(prev.sources)===JSON.stringify(result.sources)&&now-prev.checked<10800)return
+            }
+            const content=Buffer.from(JSON.stringify({...result,checked:now}))
+            requireValid(content.length<1000000)
+            const out=await fetch(root,{method:'PUT',headers,redirect:'error',body:JSON.stringify({branch:'live-manifest',message:'Refresh signed game file list',sha,content:content.toString('base64')})})
+            requireValid(out.ok)
+           }
+           await sync()
+          }
+          NODE
